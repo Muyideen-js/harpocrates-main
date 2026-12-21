@@ -44,6 +44,9 @@ from errors import (
     NOT_FOUND,
     OVERSIZED_INPUT,
     PAYLOAD_TOO_LARGE,
+    PROOF_GENERATOR_FAILURE,
+    PROOF_MALFORMED_OUTPUT,
+    PROOF_TIMEOUT,
     UPLOAD_TERMINATED_PREMATURELY,
     RATE_LIMITED,
     UNSUPPORTED_INPUT,
@@ -133,11 +136,17 @@ from retention import init_retention_worker
 from metrics import collector as metrics_collector
 try:
     from noir import (
+        NoirGeneratorFailure,
+        NoirMalformedOutput,
+        NoirTimeoutError,
         configure_noir_timeout,
         generate_aggregated_proof,
         generate_silent_witness,
     )
 except ImportError:
+    NoirGeneratorFailure = None
+    NoirMalformedOutput = None
+    NoirTimeoutError = None
     configure_noir_timeout = None
     generate_silent_witness = None
     generate_aggregated_proof = None
@@ -2295,10 +2304,21 @@ def create_app() -> Flask:
                 message="invalid Noir prover inputs",
                 status=400,
             )
-        except RuntimeError as exc:
-            app.logger.error("Noir proof generation failed: %s", exc, exc_info=True)
+        except NoirTimeoutError:
             return error_response(
-                code=INTERNAL_ERROR,
+                code=PROOF_TIMEOUT,
+                message="proof generation timed out",
+                status=504,
+            )
+        except NoirMalformedOutput:
+            return error_response(
+                code=PROOF_MALFORMED_OUTPUT,
+                message="proof generator returned unexpected output",
+                status=500,
+            )
+        except (NoirGeneratorFailure, RuntimeError):
+            return error_response(
+                code=PROOF_GENERATOR_FAILURE,
                 message="Noir proof generation failed",
                 status=500,
             )
@@ -2446,10 +2466,21 @@ def create_app() -> Flask:
                 credential_secret,
                 nullifier_secret,
             )
-        except (ValueError, RuntimeError) as exc:
-            app.logger.error("Noir aggregate proof generation failed: %s", exc, exc_info=True)
+        except NoirTimeoutError:
             return error_response(
-                code=INTERNAL_ERROR,
+                code=PROOF_TIMEOUT,
+                message="aggregate proof generation timed out",
+                status=504,
+            )
+        except NoirMalformedOutput:
+            return error_response(
+                code=PROOF_MALFORMED_OUTPUT,
+                message="aggregate proof generator returned unexpected output",
+                status=500,
+            )
+        except (NoirGeneratorFailure, ValueError, RuntimeError):
+            return error_response(
+                code=PROOF_GENERATOR_FAILURE,
                 message="Noir aggregate proof generation failed",
                 status=500,
             )
