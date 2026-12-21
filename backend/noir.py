@@ -6,6 +6,7 @@ from pathlib import Path
 from typing import Any
 
 from config import NOIR_PROOF_TIMEOUT_SECONDS_DEFAULT
+from logging_utils import sanitize_diagnostic_text
 from tracing import traced
 
 DEFAULT_NOIR_PROOF_TIMEOUT_SECONDS = NOIR_PROOF_TIMEOUT_SECONDS_DEFAULT
@@ -37,6 +38,27 @@ except ImportError:
     validate_prover_inputs = None
 
 
+class NoirError(RuntimeError):
+    """Base class for typed Noir proof-generation errors."""
+
+
+class NoirTimeoutError(NoirError):
+    """The prover process exceeded its configured time budget."""
+
+
+class NoirGeneratorFailure(NoirError):
+    """The prover process exited with a non-zero status."""
+
+
+class NoirMalformedOutput(NoirError):
+    """The prover process produced output that is not valid JSON."""
+
+
+def _sanitized_detail(completed: subprocess.CompletedProcess[str]) -> str:
+    raw = completed.stderr.strip() or completed.stdout.strip()
+    return sanitize_diagnostic_text(raw) if raw else ""
+
+
 @traced("proof.noir.generate", attributes={"proof.system": "noir"})
 def generate_silent_witness(
     video_hash: str,
@@ -65,46 +87,62 @@ def generate_silent_witness(
         except Exception as exc:
             raise ValueError(f"Invalid prover inputs: {exc}") from exc
 
-    completed = subprocess.run(
-        [
-            "powershell",
-            "-NoProfile",
-            "-ExecutionPolicy",
-            "Bypass",
-            "-File",
-            str(SINGLE_SCRIPT_PATH),
-            "-VideoHash",
-            video_hash,
-            "-CredentialSecret",
-            credential_secret,
-            "-NullifierSecret",
-            nullifier_secret,
-            "-VerifierScope",
-            verifier_scope,
-            "-Epoch",
-            str(epoch),
-        ],
-        cwd=ROOT_DIR,
-        check=False,
-        capture_output=True,
-        text=True,
-        timeout=(
-            timeout_seconds
-            if timeout_seconds is not None
-            else DEFAULT_NOIR_PROOF_TIMEOUT_SECONDS
-        ),
+    effective_timeout = (
+        timeout_seconds
+        if timeout_seconds is not None
+        else DEFAULT_NOIR_PROOF_TIMEOUT_SECONDS
     )
 
+    try:
+        completed = subprocess.run(
+            [
+                "powershell",
+                "-NoProfile",
+                "-ExecutionPolicy",
+                "Bypass",
+                "-File",
+                str(SINGLE_SCRIPT_PATH),
+                "-VideoHash",
+                video_hash,
+                "-CredentialSecret",
+                credential_secret,
+                "-NullifierSecret",
+                nullifier_secret,
+                "-VerifierScope",
+                verifier_scope,
+                "-Epoch",
+                str(epoch),
+            ],
+            cwd=ROOT_DIR,
+            check=False,
+            capture_output=True,
+            text=True,
+            timeout=effective_timeout,
+        )
+    except subprocess.TimeoutExpired as exc:
+        raise NoirTimeoutError(
+            sanitize_diagnostic_text(
+                f"proof generation timed out after {effective_timeout}s"
+            )
+        ) from exc
+
     if completed.returncode != 0:
-        detail = completed.stderr.strip() or completed.stdout.strip()
-        raise RuntimeError(detail or "Noir proof generation failed.")
+        detail = _sanitized_detail(completed)
+        raise NoirGeneratorFailure(
+            detail or "Noir proof generation failed."
+        )
 
     for line in completed.stdout.splitlines():
         line = line.strip()
         if line.startswith("{") and line.endswith("}"):
-            return json.loads(line)
+            try:
+                return json.loads(line)
+            except json.JSONDecodeError as exc:
+                raise NoirMalformedOutput(
+                    "Noir proof generator returned invalid JSON."
+                ) from exc
 
-    raise RuntimeError("Noir proof generator did not return JSON.")
+    raise NoirMalformedOutput("Noir proof generator did not return JSON.")
 
 
 @traced("proof.noir.aggregate", attributes={"proof.system": "noir"})
@@ -131,7 +169,9 @@ def generate_aggregated_proof(
 
     Raises:
         ValueError: If the batch size is out of bounds.
-        RuntimeError: If the Noir/batch process fails.
+        NoirTimeoutError: If the prover exceeds its time budget.
+        NoirGeneratorFailure: If the prover exits with a non-zero status.
+        NoirMalformedOutput: If the prover output is not valid JSON.
     """
     batch_size = len(video_hashes)
     try:
@@ -175,27 +215,43 @@ def generate_aggregated_proof(
         }
     )
 
-    completed = subprocess.run(
-        cmd,
-        input=secrets_payload,
-        cwd=ROOT_DIR,
-        check=False,
-        capture_output=True,
-        text=True,
-        timeout=(
-            timeout_seconds
-            if timeout_seconds is not None
-            else DEFAULT_NOIR_PROOF_TIMEOUT_SECONDS
-        ),
+    effective_timeout = (
+        timeout_seconds
+        if timeout_seconds is not None
+        else DEFAULT_NOIR_PROOF_TIMEOUT_SECONDS
     )
 
+    try:
+        completed = subprocess.run(
+            cmd,
+            input=secrets_payload,
+            cwd=ROOT_DIR,
+            check=False,
+            capture_output=True,
+            text=True,
+            timeout=effective_timeout,
+        )
+    except subprocess.TimeoutExpired as exc:
+        raise NoirTimeoutError(
+            sanitize_diagnostic_text(
+                f"aggregated proof generation timed out after {effective_timeout}s"
+            )
+        ) from exc
+
     if completed.returncode != 0:
-        detail = completed.stderr.strip() or completed.stdout.strip()
-        raise RuntimeError(detail or "Aggregated proof generation failed.")
+        detail = _sanitized_detail(completed)
+        raise NoirGeneratorFailure(
+            detail or "Aggregated proof generation failed."
+        )
 
     for line in completed.stdout.splitlines():
         line = line.strip()
         if line.startswith("{") and line.endswith("}"):
-            return json.loads(line)
+            try:
+                return json.loads(line)
+            except json.JSONDecodeError as exc:
+                raise NoirMalformedOutput(
+                    "Aggregated proof generator returned invalid JSON."
+                ) from exc
 
-    raise RuntimeError("Aggregated proof generator did not return JSON.")
+    raise NoirMalformedOutput("Aggregated proof generator did not return JSON.")
