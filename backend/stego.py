@@ -45,10 +45,14 @@ from metadata_errors import (
 
 BORDER_BLOCK = 6
 BORDER_STRIDE = 2
+_ENVELOPE_HEADER_BITS = (7 + 4 + 32) * 8
 # Maximum pixels per decoded video frame (7680x4320 = 8K UHD, ~99.5 MB per raw
 # RGB24 frame). Probed streams exceeding this budget are rejected before any
 # frame buffer is allocated.
 MAX_VIDEO_FRAME_PIXELS = 7680 * 4320
+# Maximum number of decoded video frames scanned during metadata extraction
+# before failing with StegoLimitExceededError.
+MAX_EXTRACT_SCAN_FRAMES = 240
 
 DEFAULT_STEGO_MEMORY_LIMIT_BYTES = STEGO_MEMORY_LIMIT_BYTES_DEFAULT
 DEFAULT_STEGO_CPU_LIMIT_SECONDS = STEGO_CPU_LIMIT_SECONDS_DEFAULT
@@ -253,27 +257,49 @@ def _embed_metadata_process(
         _close_process(process_out)
 
 
-def _extract_metadata_process(source_path: str) -> dict[str, Any] | None:
+def _extract_metadata_process(
+    source_path: str,
+    *,
+    max_scan_frames: int = MAX_EXTRACT_SCAN_FRAMES,
+) -> dict[str, Any] | None:
     ffmpeg = _require("ffmpeg")
     info = _probe_video(source_path)
     process = _start_decode(ffmpeg, source_path, info)
     timer = _kill_after_timeout(process, 60.0)
     frame_size = info.width * info.height * 3
-    frames: list[np.ndarray] = []
+    positions = _border_positions(info.width, info.height)
+    border_bits: list[int] = []
+    lsb_bits: list[int] = []
+    lsb_target_bits: int | None = None
+    lsb_done = False
+    frames_scanned = 0
 
     try:
-        for _ in range(info.frame_count or 240):
+        while True:
             raw = process.stdout.read(frame_size)
-            if not raw:
+            if not raw or len(raw) != frame_size:
                 break
-            if len(raw) != frame_size:
-                break
-            frames.append(np.frombuffer(raw, dtype=np.uint8).reshape((info.height, info.width, 3)).copy())
-            border_value = _extract_from_border(frames, info.width, info.height)
+            if frames_scanned >= max_scan_frames:
+                raise StegoLimitExceededError(
+                    f"metadata extraction exceeded maximum scanned frame limit ({max_scan_frames})"
+                )
+            frames_scanned += 1
+            frame = np.frombuffer(raw, dtype=np.uint8).reshape((info.height, info.width, 3))
+            border_bits.extend(
+                _extract_border_bits_from_frame(frame, positions, info.width, info.height)
+            )
+            border_value = _unpack_progressive(border_bits)
             if border_value is not None:
                 return border_value
 
-        return _extract_from_lsb(frames)
+            if not lsb_done:
+                lsb_target_bits, lsb_done = _accumulate_lsb_bits(
+                    frame, lsb_bits, lsb_target_bits
+                )
+
+        if lsb_target_bits is not None and len(lsb_bits) >= lsb_target_bits:
+            return unpack_envelope(_bits_to_bytes(lsb_bits[:lsb_target_bits]))
+        return None
     finally:
         timer.cancel()
         _close_process(process)
@@ -515,15 +541,65 @@ def _embed_lsb_bits(frame: np.ndarray, bits: list[int]) -> None:
     flat[:limit] = (flat[:limit] & np.uint8(0xFE)) | bit_values
 
 
+def _extract_border_bits_from_frame(
+    frame: np.ndarray,
+    positions: list[tuple[int, int]],
+    width: int,
+    height: int,
+) -> list[int]:
+    bits: list[int] = []
+    for y, x in positions:
+        y0 = max(0, y - BORDER_STRIDE)
+        y1 = min(height, y + BORDER_STRIDE + 1)
+        x0 = max(0, x - BORDER_STRIDE)
+        x1 = min(width, x + BORDER_STRIDE + 1)
+        bits.append(1 if int(frame[y0:y1, x0:x1, :].mean()) >= 128 else 0)
+    return bits
+
+
+def _accumulate_lsb_bits(
+    frame: np.ndarray,
+    lsb_bits: list[int],
+    lsb_target_bits: int | None,
+) -> tuple[int | None, bool]:
+    flat = frame.reshape(-1)
+    offset = 0
+
+    if lsb_target_bits is None:
+        header_needed = _ENVELOPE_HEADER_BITS - len(lsb_bits)
+        take = min(header_needed, flat.size)
+        if take > 0:
+            lsb_bits.extend((flat[:take] & 1).tolist())
+            offset = take
+        if len(lsb_bits) < _ENVELOPE_HEADER_BITS:
+            return None, False
+
+        header = _bits_to_bytes(lsb_bits[:_ENVELOPE_HEADER_BITS])
+        magic = header[:7]
+        if magic not in (MAGIC_V1, MAGIC_V2):
+            lsb_bits.clear()
+            return None, True
+
+        size = struct.unpack(">I", header[7:11])[0]
+        if size > MAX_PAYLOAD_BYTES:
+            lsb_bits.clear()
+            return None, True
+
+        lsb_target_bits = (7 + 4 + 32 + size) * 8
+
+    remaining = lsb_target_bits - len(lsb_bits)
+    if remaining > 0 and offset < flat.size:
+        take = min(remaining, flat.size - offset)
+        lsb_bits.extend((flat[offset : offset + take] & 1).tolist())
+
+    return lsb_target_bits, len(lsb_bits) >= lsb_target_bits
+
+
 def _extract_from_border(frames: list[np.ndarray], width: int, height: int) -> dict[str, Any] | None:
+    positions = _border_positions(width, height)
     bits: list[int] = []
     for frame in frames:
-        for y, x in _border_positions(width, height):
-            y0 = max(0, y - BORDER_STRIDE)
-            y1 = min(height, y + BORDER_STRIDE + 1)
-            x0 = max(0, x - BORDER_STRIDE)
-            x1 = min(width, x + BORDER_STRIDE + 1)
-            bits.append(1 if int(frame[y0:y1, x0:x1, :].mean()) >= 128 else 0)
+        bits.extend(_extract_border_bits_from_frame(frame, positions, width, height))
 
     return _unpack_progressive(bits)
 

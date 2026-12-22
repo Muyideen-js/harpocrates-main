@@ -10,6 +10,13 @@ when omitted, read-only Soroban simulation uses a local placeholder account
 offline-friendly and in CI. When supplied, the explicit address is loaded from
 RPC via `getAccount` as before.
 
+Transaction verification decodes the Stellar transaction envelope XDR and
+checks the contract address of each `INVOKE_HOST_FUNCTION` operation that
+invokes a contract, instead of searching the envelope bytes (which could match
+the same bytes in unrelated arguments). A transaction that invokes a different
+contract is reported as `contract_mismatch`; one with no contract invocation is
+reported as `no_contract_invocation`. Both fail verification with exit code `5`.
+
 ```sh
 node dist/cli.js --version
 # or: node dist/cli.js version
@@ -137,6 +144,14 @@ can still be sensitive in context; restrict receipt access accordingly.
 
 Manifest v2 adds `verifierScope` and `epoch`, matching the frontend. V1 input
 remains readable, without silently upgrading its version.
+
+`canonicalJson`, `canonicalHash`, `canonicalMetadataHash` and
+`serializeManifest` share one canonical JSON encoding with the backend and
+frontend: recursively sorted object keys, compact separators, ASCII-only
+escaping, lowercase top-level `sourceHash`/`proofId` hex digests, and rejection
+of non-finite numbers. The cross-workspace contract is pinned by
+`devx/fixtures/canonical-json/vectors.json`; run it from `cli/` with
+`npm test -- test/canonical-json-vectors.test.ts`.
 
 Unknown optional manifest extensions are preserved during normalization. An
 extension is carried through verbatim (round-trip compatible) under its

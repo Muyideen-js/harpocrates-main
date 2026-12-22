@@ -3,13 +3,16 @@ from __future__ import annotations
 import json
 import subprocess
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 from config import NOIR_PROOF_TIMEOUT_SECONDS_DEFAULT
 from logging_utils import sanitize_diagnostic_text
 from tracing import traced
 
 DEFAULT_NOIR_PROOF_TIMEOUT_SECONDS = NOIR_PROOF_TIMEOUT_SECONDS_DEFAULT
+
+
+SubprocessRunner = Callable[..., subprocess.CompletedProcess]
 
 
 def configure_noir_timeout(timeout_seconds: int) -> None:
@@ -68,6 +71,7 @@ def generate_silent_witness(
     epoch: int = 0,
     *,
     timeout_seconds: int | None = None,
+    runner: SubprocessRunner | None = None,
 ) -> dict[str, Any]:
     """Generate a single Silent Witness proof."""
     if validate_prover_inputs is not None:
@@ -93,8 +97,9 @@ def generate_silent_witness(
         else DEFAULT_NOIR_PROOF_TIMEOUT_SECONDS
     )
 
+    run = runner if runner is not None else subprocess.run
     try:
-        completed = subprocess.run(
+        completed = run(
             [
                 "powershell",
                 "-NoProfile",
@@ -152,6 +157,7 @@ def generate_aggregated_proof(
     nullifier_secret: str,
     *,
     timeout_seconds: int | None = None,
+    runner: SubprocessRunner | None = None,
 ) -> dict[str, Any]:
     """Generate a bounded aggregated proof for multiple video hashes.
 
@@ -221,8 +227,9 @@ def generate_aggregated_proof(
         else DEFAULT_NOIR_PROOF_TIMEOUT_SECONDS
     )
 
+    run = runner if runner is not None else subprocess.run
     try:
-        completed = subprocess.run(
+        completed = run(
             cmd,
             input=secrets_payload,
             cwd=ROOT_DIR,
