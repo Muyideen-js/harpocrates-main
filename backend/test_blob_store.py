@@ -6,6 +6,7 @@ All fixtures use temporary directories and synthetic bytes only.
 from __future__ import annotations
 
 import os
+import stat
 from pathlib import Path
 from unittest.mock import patch
 
@@ -296,3 +297,104 @@ class TestBlobStoreSubpathCollection:
         assert unreferenced == [real_blob]
 
 
+
+
+class TestBlobStoreAtomicWrite:
+    """BlobStore.write goes through a temp file, fsync and os.replace."""
+
+    def test_write_creates_blob_with_owner_only_mode(self, tmp_path: Path) -> None:
+        store = _make_store(tmp_path / "blobs")
+        old_umask = os.umask(0o000) if os.name == "posix" else None
+        try:
+            path = store.write("blob.bin", b"synthetic-ciphertext")
+        finally:
+            if old_umask is not None:
+                os.umask(old_umask)
+
+        assert path.read_bytes() == b"synthetic-ciphertext"
+        if os.name == "posix":
+            assert stat.S_IMODE(path.stat().st_mode) == 0o600
+
+    def test_overwrite_keeps_owner_only_mode(self, tmp_path: Path) -> None:
+        store = _make_store(tmp_path / "blobs")
+        path = store.write("blob.bin", b"first")
+        if os.name == "posix":
+            os.chmod(path, 0o644)
+
+        store.write("blob.bin", b"second")
+
+        assert path.read_bytes() == b"second"
+        if os.name == "posix":
+            assert stat.S_IMODE(path.stat().st_mode) == 0o600
+
+    def test_write_fsyncs_before_replace(self, tmp_path: Path) -> None:
+        store = _make_store(tmp_path / "blobs")
+        calls: list[str] = []
+        real_fsync, real_replace = os.fsync, os.replace
+
+        def tracking_fsync(fd: int) -> None:
+            calls.append("fsync")
+            real_fsync(fd)
+
+        def tracking_replace(src, dst) -> None:
+            calls.append("replace")
+            real_replace(src, dst)
+
+        with patch.object(storage.os, "fsync", tracking_fsync), patch.object(
+            storage.os, "replace", tracking_replace
+        ):
+            store.write("blob.bin", b"synthetic")
+
+        assert "replace" in calls
+        assert calls.index("fsync") < calls.index("replace")
+
+    def test_failed_write_leaves_no_partial_blob_or_temp_file(self, tmp_path: Path) -> None:
+        root = tmp_path / "blobs"
+        store = _make_store(root)
+
+        with patch.object(storage.os, "fsync", side_effect=OSError("synthetic disk failure")):
+            with pytest.raises(OSError, match="synthetic disk failure"):
+                store.write("blob.bin", b"synthetic")
+
+        assert not (root / "blob.bin").exists()
+        assert list(root.iterdir()) == []
+
+    def test_failed_replace_keeps_previous_blob_and_removes_temp(self, tmp_path: Path) -> None:
+        root = tmp_path / "blobs"
+        store = _make_store(root)
+        store.write("blob.bin", b"previous-complete-blob")
+
+        with patch.object(storage.os, "replace", side_effect=OSError("synthetic rename failure")):
+            with pytest.raises(OSError, match="synthetic rename failure"):
+                store.write("blob.bin", b"new-blob")
+
+        assert (root / "blob.bin").read_bytes() == b"previous-complete-blob"
+        assert sorted(p.name for p in root.iterdir()) == ["blob.bin"]
+
+    def test_temp_file_is_created_in_destination_directory(self, tmp_path: Path) -> None:
+        root = tmp_path / "blobs"
+        store = _make_store(root)
+        seen_dirs: list[str] = []
+        real_mkstemp = storage.tempfile.mkstemp
+
+        def tracking_mkstemp(*args, **kwargs):
+            seen_dirs.append(kwargs.get("dir"))
+            return real_mkstemp(*args, **kwargs)
+
+        with patch.object(storage.tempfile, "mkstemp", tracking_mkstemp):
+            path = store.write("nested/blob.bin", b"synthetic")
+
+        assert seen_dirs == [str(path.parent)]
+        assert sorted(p.name for p in path.parent.iterdir()) == ["blob.bin"]
+
+    def test_protected_path_check_still_runs_on_final_destination(self, tmp_path: Path) -> None:
+        root = tmp_path / "blobs"
+        root.mkdir()
+        protected = (root / "registry.db").resolve()
+        store = _make_store(root, protected_paths=frozenset({protected}))
+
+        with patch.object(storage.tempfile, "mkstemp") as mkstemp:
+            with pytest.raises(ValueError):
+                store.write("registry.db", b"synthetic")
+            mkstemp.assert_not_called()
+        assert list(root.iterdir()) == []

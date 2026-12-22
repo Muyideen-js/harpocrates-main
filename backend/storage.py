@@ -322,6 +322,60 @@ purge_stale_job_files = sweep_job_files
 #     When set it is added to the protected-paths set so that evidence
 #     blobs can never overwrite it.
 
+_BLOB_TMP_PREFIX = ".blob-write-"
+_BLOB_TMP_SUFFIX = ".tmp"
+_BLOB_FILE_MODE = 0o600
+
+
+def _write_blob_atomically(destination: Path, data: bytes) -> None:
+    """Write *data* to *destination* via a same-directory temp file.
+
+    ``tempfile.mkstemp`` creates the file with mode ``0600`` on POSIX
+    regardless of umask, and the mode is set explicitly as well so a
+    future change of temp-file helper cannot widen it. The data is
+    ``fsync``-ed before :func:`os.replace`, which is atomic on the same
+    filesystem; the directory is ``fsync``-ed afterwards on POSIX so the
+    rename itself survives a crash. On any failure the temp file is
+    unlinked and the exception propagates unchanged.
+    """
+    fd, tmp_name = tempfile.mkstemp(
+        dir=str(destination.parent),
+        prefix=_BLOB_TMP_PREFIX,
+        suffix=_BLOB_TMP_SUFFIX,
+    )
+    try:
+        with os.fdopen(fd, "wb") as handle:
+            if os.name == "posix":
+                os.fchmod(handle.fileno(), _BLOB_FILE_MODE)
+            handle.write(data)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(tmp_name, destination)
+    except BaseException:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
+    _fsync_directory(destination.parent)
+
+
+def _fsync_directory(directory: Path) -> None:
+    """Best-effort ``fsync`` of *directory* so a rename into it is durable."""
+    if os.name != "posix":
+        return
+    try:
+        dir_fd = os.open(directory, os.O_RDONLY)
+    except OSError:
+        return
+    try:
+        os.fsync(dir_fd)
+    except OSError:
+        pass
+    finally:
+        os.close(dir_fd)
+
+
 def _assert_safe_destination(destination: Path, protected_paths: frozenset[Path]) -> None:
     # Imported lazily: evidence_storage imports this module at load time.
     from evidence_storage import assert_safe_destination
@@ -412,13 +466,23 @@ class BlobStore:
         ValueError
             When *relative_name* would escape the storage root or alias a
             protected path.
-        RuntimeError
-            When an I/O error prevents the write.
+        OSError
+            When an I/O error prevents the write. The destination is left
+            as it was: either absent or holding its previous complete blob.
+
+        Notes
+        -----
+        The write is atomic: *data* goes to a temporary file in the same
+        directory, is flushed and ``fsync``-ed, and is then moved over the
+        destination with :func:`os.replace`. A crash part-way through never
+        leaves a truncated blob at *relative_name*. On POSIX the blob is
+        created with mode ``0600`` (owner read/write only), whatever the
+        process umask. The temporary file is removed if any step fails.
         """
         destination = self._resolve_destination(relative_name)
         _assert_safe_destination(destination, self._config.protected_paths)
         destination.parent.mkdir(parents=True, exist_ok=True)
-        destination.write_bytes(data)
+        _write_blob_atomically(destination, data)
         return destination
 
     def read(self, relative_name: str) -> bytes:
